@@ -761,37 +761,55 @@ def monthly_shipped(manager_id: int, since: str, as_of: str) -> InvoiceSeries:
     their own event, never rewrite the invoice month). Orders without a verified invoice clock
     are excluded from every month and reported on the result, never silently summed.
     """
+    return monthly_shipped_by_manager([manager_id], since, as_of)[manager_id]
+
+
+def monthly_shipped_by_manager(manager_ids: list[int], since: str, as_of: str) -> dict[int, InvoiceSeries]:
+    """Read the same invoice measures for the team's current client books in bounded batches."""
+    result = {mid: InvoiceSeries() for mid in manager_ids}
+    if not result:
+        return result
     window = history.explicit_window(since, as_of)
-    excluded = _excluded(window.as_of.isoformat())
-    params = {"mid": manager_id, "source_start": window.effective_start.isoformat(),
-              "asof": window.as_of.isoformat()}
+    common = {"source_start": window.effective_start.isoformat(), "asof": window.as_of.isoformat()}
+    excluded = _excluded(common["asof"])
     predicate = ""
     if excluded:
         placeholders, values = in_clause("x", sorted(excluded))
-        params.update(values)
+        common.update(values)
         predicate = f" AND oi.ProductID NOT IN {placeholders}"
-    rows = query(retained_purchase_cte() + f"""
-        SELECT CASE WHEN p.timestamp_basis IS NULL THEN NULL
-                    ELSE CONVERT(char(7),p.purchased_at,126) END AS ym,
-               SUM(CAST(oi.Qty AS decimal(30,8))*oi.PricePerItem) AS amt,
-               COUNT(DISTINCT p.order_id) AS orders
-        FROM purchase_orders p JOIN dbo.OrderItem oi ON oi.OrderID=p.order_id
-        WHERE oi.Deleted=0 AND oi.IsValidForCurrentSale=1 AND oi.ProductID IS NOT NULL
-              AND oi.Qty>0 {predicate}
-        GROUP BY CASE WHEN p.timestamp_basis IS NULL THEN NULL
-                      ELSE CONVERT(char(7),p.purchased_at,126) END
-    """, params)
-    series = InvoiceSeries()
-    for row in rows:
-        if row["ym"] is None:
-            series.unverified_orders = int(row["orders"] or 0)
-            series.unverified_amount = decimal_value(row["amt"] or 0)
+    ids = list(result)
+    for offset in range(0, len(ids), 800):
+        batch = ids[offset:offset + 800]
+        grouped = len(batch) > 1
+        if grouped:
+            placeholders, params = in_clause("manager", batch)
+            scope = f"c.MainManagerID IN {placeholders}"
         else:
-            series[row["ym"]] = decimal_value(row["amt"])
-    if series.unverified_orders:
-        log.warning("invoice_event_date_unverified", manager_id=manager_id,
-                    orders=series.unverified_orders)
-    return series
+            scope, params = "c.MainManagerID = :mid", {"mid": batch[0]}
+        group_key = "p.manager_id, " if grouped else ""
+        rows = query(retained_purchase_cte(scope, include_manager=grouped) + f"""
+            SELECT {group_key}CASE WHEN p.timestamp_basis IS NULL THEN NULL
+                        ELSE CONVERT(char(7),p.purchased_at,126) END AS ym,
+                   SUM(CAST(oi.Qty AS decimal(30,8))*oi.PricePerItem) AS amt,
+                   COUNT(DISTINCT p.order_id) AS orders
+            FROM purchase_orders p JOIN dbo.OrderItem oi ON oi.OrderID=p.order_id
+            WHERE oi.Deleted=0 AND oi.IsValidForCurrentSale=1 AND oi.ProductID IS NOT NULL
+                  AND oi.Qty>0 {predicate}
+            GROUP BY {group_key}CASE WHEN p.timestamp_basis IS NULL THEN NULL
+                          ELSE CONVERT(char(7),p.purchased_at,126) END
+        """, {**common, **params})
+        for row in rows:
+            mid = int(row["manager_id"]) if grouped else batch[0]
+            series = result[mid]
+            if row["ym"] is None:
+                series.unverified_orders = int(row["orders"] or 0)
+                series.unverified_amount = decimal_value(row["amt"] or 0)
+                if series.unverified_orders:
+                    log.warning("invoice_event_date_unverified", manager_id=mid,
+                                orders=series.unverified_orders)
+            else:
+                series[row["ym"]] = decimal_value(row["amt"])
+    return result
 
 
 def _kyiv_midnight_utc(day) -> str:

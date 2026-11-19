@@ -94,12 +94,18 @@ def _metric(series: dict[str, object], current_month: str, mtd: object,
 def compute_target(manager_id: int, as_of: str | None = None,
                    trailing_months: int | None = None) -> dict:
     """Current-month minimum target + pace for a manager, for both shipped and paid."""
+    return compute_targets([manager_id], as_of, trailing_months)[manager_id]
+
+
+def compute_targets(manager_ids: list[int], as_of: str | None = None,
+                    trailing_months: int | None = None) -> dict[int, dict]:
+    """Compute one snapshot for all requested managers using the same calendar and invoice window."""
+    if not manager_ids:
+        return {}
     s = get_settings()
     trailing_months = trailing_months if trailing_months is not None else s.target_trailing_months
     today = (datetime.strptime(as_of, "%Y-%m-%d").date() if as_of
              else datetime.now(ZoneInfo(s.timezone)).date())
-    current_month = today.strftime("%Y-%m")
-
     first_of_month = today.replace(day=1)
     since = first_of_month
     for _ in range(trailing_months):  # step back trailing_months whole months
@@ -108,11 +114,23 @@ def compute_target(manager_id: int, as_of: str | None = None,
     asof_excl = (today + timedelta(days=1)).isoformat()  # include today in MTD (queries use < :asof)
     coverage = history.explicit_window(since_str, asof_excl)
 
-    shipped = sig.monthly_shipped(manager_id, since_str, asof_excl)
-    paid = sig.monthly_paid(manager_id, since_str, asof_excl)
-
+    if len(manager_ids) == 1:
+        mid = manager_ids[0]
+        invoices = {mid: sig.monthly_shipped(mid, since_str, asof_excl)}
+    else:
+        invoices = sig.monthly_shipped_by_manager(manager_ids, since_str, asof_excl)
     wd = working_days_in_month(today.year, today.month)
     wd_elapsed = working_days_elapsed(today)
+    return {
+        mid: _target_result(mid, today, coverage, wd, wd_elapsed, trailing_months, shipped,
+                            sig.monthly_paid(mid, since_str, asof_excl))
+        for mid, shipped in invoices.items()
+    }
+
+
+def _target_result(manager_id: int, today: date, coverage: history.HistoryWindow,
+                   wd: int, wd_elapsed: int, trailing_months: int, shipped: dict, paid: dict) -> dict:
+    current_month = today.strftime("%Y-%m")
     unverified_orders = int(getattr(shipped, "unverified_orders", 0) or 0)
 
     return {

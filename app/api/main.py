@@ -927,8 +927,8 @@ def _guard_team_stats(manager_id: int, stats: dict) -> None:
     raise HTTPException(status_code=502, detail="team_stats_invariant_failed")
 
 
-# /head/team and /targets/overview both fan out targets.compute_target over every manager (2 SQL
-# aggregations each) plus team_stats; the console polls /head/team every 60s. Precompute ONE shared
+# The console polls /head/team every 60s. Both team endpoints use targets and task statistics.
+# Precompute one shared
 # snapshot (same warmer pattern as the debt dashboard above) so the poll and the first paint read
 # cached data. Explicit dates are current-only, so they share the same date-keyed cache safely.
 _TEAM_SNAP_TTL_S = 90.0
@@ -984,12 +984,13 @@ def _build_team_snapshot(as_of_str: str) -> dict:
     coverage = history.rolling_days(as_of, 365)
     mids = signals_repository.all_managers()
     names = signals_repository.manager_names(mids)
+    targets_by_manager = targets.compute_targets(mids, as_of=as_of_str)
     unverified_orders = 0
     for mid in mids:
         # A team response is an accounting/management aggregate: silently skipping one failed
         # manager would make every total look valid while being incomplete. Fail the endpoint
         # closed and let the proxy surface the upstream error instead.
-        target = targets.compute_target(mid, as_of=as_of_str)
+        target = targets_by_manager[mid]
         if target.get("as_of") != as_of_str or target.get("month") != as_of_str[:7]:
             log.error(
                 "target_period_mismatch",

@@ -48,3 +48,29 @@ def test_imported_sale_created_before_invoicing_is_verified_by_its_invoice_clock
     series = sig.monthly_shipped(1, "2025-01-01", "2026-10-02")
     assert series.unverified_orders == 0
     assert series == {"2026-10": Decimal(800)}
+
+
+def test_team_invoices_match_each_manager_in_one_query(sql_fixture, monkeypatch):
+    _, query = sql_fixture
+    calls = []
+
+    def measured(sql, params):
+        calls.append(sql)
+        return query(sql, params)
+
+    monkeypatch.setattr(sig, "query", measured)
+    monkeypatch.setattr(sig, "_excluded", lambda day: [])
+    bounds = ("2025-01-01", "2026-10-02")
+    assert sig.monthly_shipped_by_manager([], *bounds) == {}
+    assert not calls
+    combined = sig.monthly_shipped_by_manager([2, 1, 3, 1], *bounds)
+    assert len(calls) == 1
+    assert set(combined) == {1, 2, 3}
+    for mid, actual in combined.items():
+        single = sig.monthly_shipped(mid, *bounds)
+        assert actual == single
+        assert actual.unverified_orders == single.unverified_orders
+        assert actual.unverified_amount == single.unverified_amount
+    assert combined[1].unverified_orders == 1
+    assert combined[2].unverified_orders == 0
+    assert combined[3] == {}

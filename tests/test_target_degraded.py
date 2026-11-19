@@ -81,8 +81,8 @@ def api(monkeypatch):
                         lambda ids: {i: f"Manager {i}" for i in ids})
     months = {"2026-08": 300, "2026-09": 300, "2026-10": 300, "2026-11": 50}
     monkeypatch.setattr(
-        sig, "monthly_shipped",
-        lambda mid, since, asof: _series(months, 2 if mid == 1 else 0, "10"))
+        sig, "monthly_shipped_by_manager",
+        lambda ids, since, asof: {mid: _series(months, 2 if mid == 1 else 0, "10") for mid in ids})
     monkeypatch.setattr(sig, "monthly_paid", lambda mid, since, asof: months)
     return TestClient(main.app), main
 

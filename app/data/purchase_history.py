@@ -16,14 +16,16 @@ import re
 
 def retained_purchase_cte(
     scope_sql: str = "c.MainManagerID = :mid", start_param: str = "source_start", end_param: str = "asof",
-    *, materialize_orders: bool = False
+    *, materialize_orders: bool = False, include_manager: bool = False
 ) -> str:
     for name in (start_param, end_param):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise ValueError("Invalid internal purchase boundary parameter")
+    owner = "c.MainManagerID AS manager_id, " if include_manager else ""
+    owner_column = "manager_id, " if include_manager else ""
     sql = f"""
     WITH purchase_candidates AS (
-        SELECT c.ID AS client_id, o.ID AS order_id, o.Created AS raw_order_created,
+        SELECT {owner}c.ID AS client_id, o.ID AS order_id, o.Created AS raw_order_created,
                CASE WHEN sale.imported = 0
                          OR (basis.matches_invoice = 1 AND basis.matches_created = 0)
                     THEN sale.invoice_at ELSE sale.sale_created END AS event_at,
@@ -64,7 +66,7 @@ def retained_purchase_cte(
         ) basis
         WHERE c.Deleted = 0 AND ({scope_sql}) AND sale.sale_count = 1
     ), purchase_dates AS (
-        SELECT client_id, order_id, raw_order_created, timestamp_basis,
+        SELECT {owner_column}client_id, order_id, raw_order_created, timestamp_basis,
                CASE WHEN timestamp_basis IS NOT NULL THEN event_at END AS purchased_at_utc,
                CASE WHEN timestamp_basis IS NOT NULL THEN
                     CAST(event_at AT TIME ZONE 'UTC' AT TIME ZONE 'FLE Standard Time' AS datetime2)

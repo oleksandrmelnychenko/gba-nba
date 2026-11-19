@@ -60,7 +60,8 @@ def client(monkeypatch):
                         lambda ids: {i: f"Manager {i}" for i in ids})
 
     from app.services import targets
-    monkeypatch.setattr(targets, "compute_target", _target_stub)
+    monkeypatch.setattr(targets, "compute_targets",
+                        lambda ids, as_of: {i: _target_stub(i, as_of) for i in ids})
     return TestClient(main.app)
 
 
@@ -110,9 +111,9 @@ def test_explicit_current_date_reuses_same_snapshot_for_team_and_targets(client,
     target_calls = []
     stats_calls = []
 
-    def compute_target(manager_id, as_of=None):
-        target_calls.append((manager_id, as_of))
-        return _target_stub(manager_id, as_of)
+    def compute_targets(ids, as_of=None):
+        target_calls.append((list(ids), as_of))
+        return {i: _target_stub(i, as_of) for i in ids}
 
     def team_stats(manager_id, as_of):
         stats_calls.append((manager_id, as_of))
@@ -127,7 +128,7 @@ def test_explicit_current_date_reuses_same_snapshot_for_team_and_targets(client,
             "conversion_rate": 0.0,
         }
 
-    monkeypatch.setattr(targets, "compute_target", compute_target)
+    monkeypatch.setattr(targets, "compute_targets", compute_targets)
     monkeypatch.setattr(main.lifecycle, "team_stats", team_stats)
 
     params = {"manager_net_uid": HEAD_UID, "as_of_date": "2026-08-01"}
@@ -137,7 +138,7 @@ def test_explicit_current_date_reuses_same_snapshot_for_team_and_targets(client,
     assert team_response.status_code == 200
     assert target_response.status_code == 200
     assert team_response.json()["as_of"] == "2026-08-01"
-    assert target_calls == [(1, "2026-08-01"), (2, "2026-08-01")]
+    assert target_calls == [([1, 2], "2026-08-01")]
     assert stats_calls == [(1, "2026-08-01"), (2, "2026-08-01")]
 
 

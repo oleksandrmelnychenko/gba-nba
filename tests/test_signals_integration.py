@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from collections import Counter
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -110,58 +110,70 @@ def test_generate_produces_a_spread_of_urgencies(manager_id):
 
 
 def test_target_mtd_matches_independent_sql_to_the_cent(manager_id):
-    from app.data.db import query
+    from app.data.db import in_clause, query
 
     result = targets.compute_target(manager_id, as_of=AS_OF)
-    month_start = f"{AS_OF[:7]}-01"
-    asof_exclusive = (
-        datetime.fromisoformat(AS_OF).date()
-        + __import__("datetime").timedelta(days=1)
-    ).isoformat()
-    synthetic = sorted(sig._excluded(AS_OF))
-    from app.data.db import in_clause
+    kyiv = ZoneInfo("Europe/Kyiv")
+    next_day = datetime.fromisoformat(AS_OF) + timedelta(days=1)
+    first_day = datetime.fromisoformat(AS_OF).replace(day=1)
+    bounds = {
+        "mid": manager_id,
+        "start": first_day.replace(tzinfo=kyiv).astimezone(UTC).replace(tzinfo=None),
+        "end": next_day.replace(tzinfo=kyiv).astimezone(UTC).replace(tzinfo=None),
+    }
+    excluded = sorted(sig._excluded(next_day.date().isoformat()))
+    placeholders, params = in_clause("excluded", excluded)
+    exclusion = f"AND oi.ProductID NOT IN {placeholders}" if excluded else ""
 
-    excluded_sql, excluded_params = in_clause("excluded", synthetic)
+    # Verify invoice identity independently, then sum the original invoice lines in the Kyiv month.
+    # Count eligible sales before filtering dates. An out-of-period sibling still disqualifies an order.
     shipped = query(
         f"""
-        SELECT SUM(CAST(oi.Qty AS decimal(38, 14))
-                   * CAST(oi.PricePerItem AS decimal(38, 14))) AS amount
-        FROM dbo.[Order] o
-        JOIN dbo.ClientAgreement ca ON ca.ID = o.ClientAgreementID
-        JOIN dbo.OrderItem oi ON oi.OrderID = o.ID
-        JOIN dbo.Client c ON c.ID = ca.ClientID
-        WHERE c.Deleted = 0 AND c.MainManagerID = :mid
-              AND oi.IsValidForCurrentSale = 1
-              AND o.Created >= :month_start AND o.Created < :asof_exclusive
-              AND oi.ProductID IS NOT NULL
-              AND oi.ProductID NOT IN {excluded_sql}
+        WITH invoices AS (
+            SELECT s.ID, s.OrderID, s.IsImported, s.Created, s.ChangedToInvoice,
+                   COUNT(*) OVER (PARTITION BY s.OrderID) AS copies
+            FROM dbo.Sale s
+            JOIN dbo.[Order] o ON o.ID=s.OrderID AND o.Deleted=0 AND o.IsMerged=0
+            JOIN dbo.ClientAgreement ca ON ca.ID=o.ClientAgreementID AND ca.Deleted=0
+            JOIN dbo.Client c ON c.ID=ca.ClientID AND c.Deleted=0 AND c.MainManagerID=:mid
+            WHERE s.Deleted=0 AND s.IsMerged=0 AND s.ChangedToInvoice IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM dbo.DataSyncAccountingSourceTarget t
+                  WHERE t.TargetEntityType=N'Sale' AND t.TargetEntityID=s.ID AND t.IsCurrent=1 AND t.OwnershipType=1)
+        )
+        SELECT SUM(CAST(oi.Qty AS decimal(30,8))*oi.PricePerItem) AS amount
+        FROM invoices i JOIN dbo.OrderItem oi ON oi.OrderID=i.OrderID
+        OUTER APPLY (
+            SELECT COUNT(*) AS documents, MIN(src.first_date) AS first_date, MAX(src.last_date) AS last_date
+            FROM (SELECT MIN(l.DestinationDocumentDate) AS first_date,
+                         MAX(l.DestinationDocumentDate) AS last_date
+                  FROM dbo.DataSyncImportedSaleSourceLine l WHERE l.LocalSaleID=i.ID AND l.IsPresent=1
+                  GROUP BY l.SourceSaleID,l.ImportedForAmg) src
+        ) evidence
+        CROSS APPLY (SELECT CASE WHEN i.IsImported=0 THEN i.ChangedToInvoice
+            WHEN i.IsImported=1 AND evidence.documents=1 AND evidence.first_date=evidence.last_date THEN
+              CASE WHEN ABS(DATEDIFF_BIG(millisecond,evidence.first_date,i.Created))<=4 THEN i.Created
+                   WHEN ABS(DATEDIFF_BIG(millisecond,evidence.first_date,i.ChangedToInvoice))<=4
+                     THEN i.ChangedToInvoice END END AS event_utc) verified
+        WHERE i.copies=1 AND verified.event_utc>=:start AND verified.event_utc<:end
+          AND oi.Deleted=0 AND oi.IsValidForCurrentSale=1
+          AND oi.ProductID IS NOT NULL AND oi.Qty>0 {exclusion}
         """,
-        {
-            "mid": manager_id,
-            "month_start": month_start,
-            "asof_exclusive": asof_exclusive,
-            **excluded_params,
-        },
+        {**bounds, **params},
     )[0]["amount"]
     paid = query(
         """
-        SELECT SUM(CAST(dbo.GetExchangedToEuroValue(
-                       p.Amount, p.CurrencyID, p.FromDate) AS decimal(38, 14))) AS amount
-        FROM dbo.IncomePaymentOrder p
-        JOIN dbo.Client c ON c.ID = p.ClientID
-        WHERE c.Deleted = 0 AND c.MainManagerID = :mid
-              AND p.Deleted = 0
-              AND p.FromDate >= :month_start AND p.FromDate < :asof_exclusive
+        SELECT SUM(p.EuroAmount) AS amount FROM dbo.IncomePaymentOrder p
+        JOIN dbo.Client c ON c.ID=p.ClientID AND c.Deleted=0 AND c.MainManagerID=:mid
+        WHERE p.Deleted=0 AND p.IsCanceled=0 AND p.FromDate>=:start AND p.FromDate<:end
+          AND NOT EXISTS (SELECT 1 FROM dbo.DataSyncAccountingSourceTarget t
+              WHERE t.TargetEntityType=N'IncomePaymentOrder' AND t.TargetEntityID=p.ID
+                AND t.IsCurrent=1 AND t.OwnershipType=1)
         """,
-        {
-            "mid": manager_id,
-            "month_start": month_start,
-            "asof_exclusive": asof_exclusive,
-        },
+        bounds,
     )[0]["amount"]
 
-    assert result["shipped"]["mtd"] == cents(shipped)
-    assert result["paid"]["mtd"] == cents(paid)
+    assert result["shipped"]["mtd"] == cents(shipped or 0)
+    assert result["paid"]["mtd"] == cents(paid or 0)
 
 
 def test_monthly_history_clamp_matches_explicit_source_floor(manager_id):

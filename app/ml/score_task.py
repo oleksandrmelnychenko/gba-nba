@@ -149,6 +149,61 @@ def model_age_days(now: datetime | None = None) -> float | None:
     return ((now or datetime.now(UTC)) - written).total_seconds() / 86400.0
 
 
+def model_freshness(now: datetime | None = None) -> dict[str, Any]:
+    """Uncached active-model age and latest retrain outcome for /health observability."""
+    current = now or datetime.now(UTC)
+    trained_at: str | None = None
+    meta_path = ART / "model_meta.json"
+    if meta_path.is_file():
+        try:
+            raw_trained = json.loads(meta_path.read_text()).get("trained_at")
+            if isinstance(raw_trained, str) and raw_trained:
+                trained_at = raw_trained
+        except (OSError, ValueError):
+            trained_at = None
+
+    age: float | None = None
+    if trained_at is not None:
+        try:
+            parsed = datetime.fromisoformat(trained_at)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            age = round(max(0.0, (current - parsed).total_seconds() / 86400.0), 2)
+        except ValueError:
+            age = None
+
+    model_path = ART / "propensity_model.joblib"
+    if (trained_at is None or age is None) and model_path.is_file():
+        try:
+            written = datetime.fromtimestamp(model_path.stat().st_mtime, UTC)
+            if trained_at is None:
+                trained_at = written.replace(microsecond=0).isoformat()
+            if age is None:
+                age = round(max(0.0, (current - written).total_seconds() / 86400.0), 2)
+        except OSError:
+            pass
+
+    last_retrain: dict | None = None
+    outcome = "unknown"
+    status_path = ART / "retrain_status.json"
+    try:
+        if status_path.is_file():
+            loaded = json.loads(status_path.read_text())
+            if isinstance(loaded, dict) and isinstance(loaded.get("outcome"), str):
+                last_retrain = loaded
+                outcome = loaded["outcome"]
+    except (OSError, ValueError):
+        last_retrain = None
+        outcome = "unknown"
+
+    return {
+        "trained_at": trained_at,
+        "active_model_age_days": age,
+        "last_retrain_outcome": outcome,
+        "last_retrain": last_retrain,
+    }
+
+
 def _vectorize(task: dict[str, Any]) -> np.ndarray:
     tt = task.get("task_type")
     row = {f: 0.0 for f in FEATURES}

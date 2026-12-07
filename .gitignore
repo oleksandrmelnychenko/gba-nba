@@ -20,3 +20,4 @@ app/ml/artifacts/metrics.json
 app/ml/artifacts/MODEL_CARD.md
 .venv-*/
 app/ml/artifacts/calibration.json
+app/ml/artifacts/retrain_status.json

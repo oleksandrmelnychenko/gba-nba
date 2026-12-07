@@ -275,6 +275,10 @@ def test_main_swaps_on_pass_restores_on_fail(tmp_path, monkeypatch):
     rc = retrain.main()
     assert rc == 0
     assert (art / "propensity_model.joblib").read_bytes() == b"MODEL_NEW"
+    swap_status = json.loads((art / retrain.RETRAIN_STATUS_FILE).read_text())
+    assert swap_status["outcome"] == "swapped"
+    assert swap_status["exit_code"] == 0
+    assert swap_status["kept_previous_model"] is False
 
     # reset to OLD for the FAIL case
     (art / "propensity_model.joblib").write_bytes(b"MODEL_OLD")
@@ -291,6 +295,12 @@ def test_main_swaps_on_pass_restores_on_fail(tmp_path, monkeypatch):
     assert (art / "propensity_model.joblib").read_bytes() == b"MODEL_OLD"  # restored
     # metrics restored to the old AUC too
     assert retrain._pooled_oot_auc(art / "metrics.json") == pytest.approx(0.73)
+    refused_status = json.loads((art / retrain.RETRAIN_STATUS_FILE).read_text())
+    assert refused_status["outcome"] == "gate_refused"
+    assert refused_status["exit_code"] == 3
+    assert refused_status["kept_previous_model"] is True
+    unit_text = (ROOT / "deploy" / "systemd" / "gba-nba-retrain.service").read_text()
+    assert "SuccessExitStatus=3" in unit_text
 
 
 # ----------------------------------------------------------------------- same-rows gate

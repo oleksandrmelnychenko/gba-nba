@@ -276,9 +276,10 @@ def health() -> dict:
             "source_history_start_mismatch",
         ]
     try:
-        from app.ml.score_task import model_compatibility
+        from app.ml.score_task import model_compatibility, model_freshness
 
         model = model_compatibility()
+        freshness = model_freshness()
     except Exception as exc:  # noqa: BLE001
         log.error("nba_model_readiness_failed", error=str(exc))
         model = {
@@ -287,6 +288,12 @@ def health() -> dict:
             "model_source_history_start": None,
             "model_training_window_days": None,
             "model_training_vintages": [],
+        }
+        freshness = {
+            "trained_at": None,
+            "active_model_age_days": None,
+            "last_retrain_outcome": "unknown",
+            "last_retrain": None,
         }
     business_ready = (
         bool(source["source_ready"])
@@ -312,6 +319,7 @@ def health() -> dict:
         **source,
         **generation,
         **model,
+        **freshness,
         "source_history_contract_ready": source_history_contract_ready,
         "scoring_degraded": scoring_state["degraded"],
         "scoring_degraded_reasons": scoring_state["degraded_reasons"],

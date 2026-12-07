@@ -11,6 +11,7 @@ estimate the incremental effect of a manager touch.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import joblib
@@ -652,6 +653,7 @@ def main() -> None:
 
     meta = {
         "production_model": prod_name,
+        "trained_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
         "features": FEATURES,
         "task_types": TASK_TYPES,
         "calibration": "isotonic",

@@ -142,3 +142,37 @@ def test_health_cannot_be_green_without_generation_proof(monkeypatch):
     assert response.json()["history_complete"] is True
     assert "model_compatible" in response.json()
     assert response.json()["source_history_contract_ready"] is True
+    assert "trained_at" in response.json()
+    assert "active_model_age_days" in response.json()
+    assert "last_retrain_outcome" in response.json()
+
+
+def test_health_reports_model_freshness_and_gate_refused_outcome(monkeypatch, tmp_path):
+    import json
+
+    from app.ml import score_task
+
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "propensity_model.joblib").write_bytes(b"MODEL")
+    (art / "model_meta.json").write_text(
+        json.dumps({"trained_at": "2026-12-07T12:43:05+00:00"})
+    )
+    (art / "retrain_status.json").write_text(
+        json.dumps(
+            {
+                "outcome": "gate_refused",
+                "exit_code": 3,
+                "recorded_at": "2026-12-07T13:00:00+00:00",
+                "kept_previous_model": True,
+                "summary": "unseen fold regression",
+            }
+        )
+    )
+    monkeypatch.setattr(score_task, "ART", art)
+    fresh = score_task.model_freshness()
+    assert fresh["trained_at"] == "2026-12-07T12:43:05+00:00"
+    assert isinstance(fresh["active_model_age_days"], float)
+    assert fresh["active_model_age_days"] >= 0.0
+    assert fresh["last_retrain_outcome"] == "gate_refused"
+    assert fresh["last_retrain"]["exit_code"] == 3

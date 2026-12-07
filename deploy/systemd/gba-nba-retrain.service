@@ -15,9 +15,11 @@ WorkingDirectory=/root/projects/gba-nba
 # which heads are published (enough labelled rows and OOT AUC >= the floor); the rest are served by the
 # heuristic. Only the newest 4 backup dirs are kept. Uses gba-nba's OWN venv (pandas/sklearn live there).
 ExecStart=/root/projects/gba-nba/.venv/bin/python scripts/retrain.py --auc-floor 0.62 --auc-epsilon 0.01
-# Belt-and-suspenders: restart the live service after a successful swap so the in-process model
-# lru_cache (app/ml/score_task.py) picks up the new artifacts. Harmless if already current.
-ExecStartPost=/bin/systemctl try-restart gba-nba.service
+# Exit 3 means the gate kept the previous champion model (valid outcome, not a unit failure).
+SuccessExitStatus=3
+# Restart the live service ONLY when a new model was actually swapped in (exit 0) so an exit-3
+# gate refusal does not drop warm caches unnecessarily.
+ExecStartPost=/bin/sh -c 'if [ "$$EXIT_STATUS" = "0" ]; then exec /bin/systemctl try-restart gba-nba.service; fi'
 TimeoutStartSec=3600
 StandardOutput=append:/var/log/gba-nba-retrain.log
 StandardError=append:/var/log/gba-nba-retrain.log

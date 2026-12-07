@@ -63,6 +63,7 @@ DEFAULT_AUC_EPSILON = 0.01
 N_SNAPSHOTS = 5
 BACKUPS_KEPT = 4
 GATE_REFUSED_EXIT = 3
+RETRAIN_STATUS_FILE = "retrain_status.json"
 H_DAYS = 60  # outcome window; a vintage is only fully labelled once it is >= H_DAYS in the past
 TRAINING_WINDOW_DAYS = 365
 # Live (manager-logged) rows are ground truth; weight them up relative to the backfill proxy.
@@ -353,6 +354,29 @@ def _restore(backup_dir: Path) -> None:
     print(f"RESTORED previous artifacts + dataset from {backup_dir}")
 
 
+def _record_retrain_outcome(
+    outcome: str,
+    exit_code: int,
+    *,
+    kept_previous_model: bool,
+    summary: str,
+) -> dict:
+    """Persist the latest retrain decision outside PROD_ARTIFACTS so /health can report it."""
+    ART.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "recorded_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "kept_previous_model": kept_previous_model,
+        "summary": summary,
+    }
+    status_path = ART / RETRAIN_STATUS_FILE
+    tmp_path = status_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp_path.replace(status_path)
+    return payload
+
+
 def _rebuild_dataset(snapshots: list[str], include_live: bool) -> dict:
     """Rebuild the backfill parquet over `snapshots`, optionally union live Mongo labels.
 
@@ -499,6 +523,13 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"\nERROR during retrain: {exc}")
         _restore(backup_dir)
+        if not args.dry_run:
+            _record_retrain_outcome(
+                "error",
+                2,
+                kept_previous_model=True,
+                summary=f"retrain exception ({type(exc).__name__}): {exc}",
+            )
         _hr("RETRAIN ABORTED (exception) — old artifacts restored")
         return 2
 
@@ -584,12 +615,24 @@ def main() -> int:
             why.append("model history metadata is incompatible")
         print(f"\nGATE FAILED ({'; '.join(why)}) -> ABORTING swap.")
         _restore(backup_dir)
+        _record_retrain_outcome(
+            "gate_refused",
+            GATE_REFUSED_EXIT,
+            kept_previous_model=True,
+            summary="; ".join(why),
+        )
         _hr("RETRAIN ABORTED — old artifacts kept")
         return GATE_REFUSED_EXIT
 
     _hr("RETRAIN COMPLETE — new artifacts live")
     print(f"AUC {old_auc if old_auc is not None else float('nan'):.4f} -> {new_auc:.4f}   "
           f"backup kept at {backup_dir}")
+    _record_retrain_outcome(
+        "swapped",
+        0,
+        kept_previous_model=False,
+        summary=f"pooled OOT AUC {new_auc:.4f} >= {args.auc_floor:.2f}",
+    )
     return 0
 
 

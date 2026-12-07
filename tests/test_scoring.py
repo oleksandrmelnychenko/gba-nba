@@ -94,7 +94,12 @@ def test_urgency_bands():
 @pytest.fixture
 def model_for_every_type(monkeypatch):
     from app.core.config import get_settings
+
     monkeypatch.setattr(get_settings(), "min_model_training_rows", 0)
+    meta_without_head_withholding = {
+        k: v for k, v in score_task_module._meta().items() if k != "heads"
+    }
+    monkeypatch.setattr(score_task_module, "_meta", lambda: meta_without_head_withholding)
 
 
 @requires_trained_model

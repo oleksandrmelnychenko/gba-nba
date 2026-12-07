@@ -287,7 +287,7 @@ def test_main_swaps_on_pass_restores_on_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(retrain, "_retrain_in_place", fake_train_writing(0.60))
     monkeypatch.setattr(sys, "argv", ["retrain.py", "--auc-floor", "0.68"])
     rc = retrain.main()
-    assert rc == 1
+    assert rc == retrain.GATE_REFUSED_EXIT == 3
     assert (art / "propensity_model.joblib").read_bytes() == b"MODEL_OLD"  # restored
     # metrics restored to the old AUC too
     assert retrain._pooled_oot_auc(art / "metrics.json") == pytest.approx(0.73)
@@ -503,4 +503,4 @@ def test_gate_compares_at_the_same_cutoff_not_the_stored_auc(tmp_path, monkeypat
 
 
 def test_gate_refuses_a_recipe_worse_on_unseen_rows(tmp_path, monkeypatch):
-    assert _main_with_rescore(tmp_path, monkeypatch, history_is_informative=False) == 1
+    assert _main_with_rescore(tmp_path, monkeypatch, history_is_informative=False) == retrain.GATE_REFUSED_EXIT

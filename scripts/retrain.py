@@ -18,6 +18,9 @@ Pipeline (reuses the existing build/train logic verbatim — no duplicated model
        PASS -> keep the freshly trained artifacts; print summary.
        FAIL -> RESTORE the backed-up artifacts (the service never sees a regressed model).
 
+Exit codes: 0 new model live (or dry run passed), 1 dry run failed the gate or the run crashed,
+2 training raised and production was restored, 3 the gate kept the previous model.
+
 Because train.py writes directly into app/ml/artifacts/, the "atomic swap" is: back up first,
 train in place, and on a failed gate restore the backup. A mid-run crash leaves the backup intact.
 
@@ -59,6 +62,7 @@ DEFAULT_AUC_FLOOR = 0.62
 DEFAULT_AUC_EPSILON = 0.01
 N_SNAPSHOTS = 5
 BACKUPS_KEPT = 4
+GATE_REFUSED_EXIT = 3
 H_DAYS = 60  # outcome window; a vintage is only fully labelled once it is >= H_DAYS in the past
 TRAINING_WINDOW_DAYS = 365
 # Live (manager-logged) rows are ground truth; weight them up relative to the backfill proxy.
@@ -581,7 +585,7 @@ def main() -> int:
         print(f"\nGATE FAILED ({'; '.join(why)}) -> ABORTING swap.")
         _restore(backup_dir)
         _hr("RETRAIN ABORTED — old artifacts kept")
-        return 1
+        return GATE_REFUSED_EXIT
 
     _hr("RETRAIN COMPLETE — new artifacts live")
     print(f"AUC {old_auc if old_auc is not None else float('nan'):.4f} -> {new_auc:.4f}   "

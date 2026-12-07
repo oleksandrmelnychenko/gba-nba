@@ -8,8 +8,10 @@ Type=oneshot
 WorkingDirectory=/root/projects/gba-nba
 # Rolling-window retrain: rebuild the 5 latest fully-labelled monthly vintages (cross_sell hits the
 # persisted reco cache — no live reco contention), union any manager-logged live outcomes from Mongo,
-# retrain the calibrated propensity model, then validate (pooled OOT AUC >= 0.62 AND >= old - 0.01 on
-# the same test fold, or abort + restore) and atomically swap the artifacts. A per-type gate records
+# retrain the calibrated propensity model, then validate (pooled OOT AUC >= 0.62 AND, on the test
+# vintages the previous model never saw, the new recipe fitted to the same cutoff >= old - 0.01, or
+# abort + restore) and atomically swap the artifacts. Exit 3 = the gate kept the previous model;
+# exit 1/2 = the run itself broke. A per-type gate records
 # which heads are published (enough labelled rows and OOT AUC >= the floor); the rest are served by the
 # heuristic. Only the newest 4 backup dirs are kept. Uses gba-nba's OWN venv (pandas/sklearn live there).
 ExecStart=/root/projects/gba-nba/.venv/bin/python scripts/retrain.py --auc-floor 0.62 --auc-epsilon 0.01

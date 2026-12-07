@@ -12,8 +12,9 @@ Pipeline (reuses the existing build/train logic verbatim — no duplicated model
      no-op and the set is backfill-only — but the path is wired and tested.
   4. RETRAIN the calibrated HGB/logit propensity model (app.ml.train.main) in place.
   5. VALIDATE — the gate: pooled OOT AUC must be >= --auc-floor (default 0.62) AND, on the test
-     vintages the previous production model was never fitted on, the new model's pre-refit AUC
-     must be >= the previous model's AUC - --auc-epsilon (default 0.01).
+     vintages the previous production model was never fitted on, the new recipe fitted up to
+     the previous model's last training vintage must reach >= the previous model's AUC -
+     --auc-epsilon (default 0.01).
        PASS -> keep the freshly trained artifacts; print summary.
        FAIL -> RESTORE the backed-up artifacts (the service never sees a regressed model).
 
@@ -171,19 +172,20 @@ def _last_training_vintage(meta_path: Path) -> str | None:
 
 
 def _quality_on_unseen_rows(backup_dir: Path) -> tuple[dict | None, dict | None, str]:
-    """The PREVIOUS production model and the new one on the same test rows, restricted to the
-    vintages the previous model was never fitted on.
+    """The PREVIOUS production model and the new recipe at the SAME training cutoff, on the
+    test vintages the previous model was never fitted on.
 
     The production model is refit on every vintage of its dataset. When the window rolls one
-    month, the new test fold still holds the previous model's newest vintage, and re-scoring the
-    previous model there is partly in-sample. Only vintages after its last training vintage
-    are a fair out-of-time comparison. The new model is read from the predictions it made on
-    the test fold before its own final refit.
+    month, the new test fold still holds the previous model's newest vintage, so re-scoring it
+    there is partly in-sample. And the new model's own out-of-time predictions come from a fit
+    that stops one vintage earlier than the previous model, which handicaps it by about the
+    epsilon. Both models are therefore judged on the vintages after the previous model's last
+    training vintage, the new recipe fitted on this run's dataset up to that same vintage.
     """
     import joblib
     import pandas as pd
 
-    from app.ml.train import FEATURES, oot_predictions_path, quality_by_type
+    from app.ml.train import FEATURES, fit_production_recipe, quality_by_type
 
     old_meta_path = backup_dir / "model_meta.json"
     if old_meta_path.exists():
@@ -195,27 +197,41 @@ def _quality_on_unseen_rows(backup_dir: Path) -> tuple[dict | None, dict | None,
         return None, None, "невідомо, на яких вінтажах навчена стара модель"
 
     model_path = backup_dir / "propensity_model.joblib"
-    predictions_path = oot_predictions_path()
-    if not model_path.exists() or not PARQUET.exists() or not predictions_path.exists():
-        return None, None, "немає старої моделі, свіжого датасету або OOT-прогнозів нової моделі"
+    if not model_path.exists() or not PARQUET.exists():
+        return None, None, "немає старої моделі або свіжого датасету"
 
     try:
         frame = pd.read_parquet(PARQUET)
-        predictions = pd.read_parquet(predictions_path)
-        unseen = predictions[predictions["vintage"].astype(str).str[:10] > last_seen]
-        if unseen.empty:
+        vintage = frame["vintage"].astype(str).str[:10]
+        _, test_lo, _ = _current_split()
+        unseen = (vintage > last_seen) & (vintage >= test_lo)
+        fit_rows = vintage <= last_seen
+        if not unseen.any():
             return None, None, (f"тестовий фолд не має вінтажів після {last_seen}, "
                                 "на яких стару модель не навчали")
-        rows = frame.iloc[unseen["row"].to_numpy()]
-        if rows["label"].nunique() < 2:
-            return None, None, "незнайомі старій моделі рядки не мають обох класів"
+        rows = frame[unseen]
+        if rows["label"].nunique() < 2 or frame.loc[fit_rows, "label"].nunique() < 2:
+            return None, None, "незнайомі старій моделі рядки або рядки до її межі без обох класів"
         old_p = joblib.load(model_path).predict_proba(rows[FEATURES].astype(float))[:, 1]
+        prod_name = json.loads((ART / "metrics.json").read_text()).get("production_model", "hgb")
+        same_cutoff = fit_production_recipe(
+            prod_name, frame.loc[fit_rows, FEATURES].astype(float),
+            frame.loc[fit_rows, "label"].to_numpy().astype(int))
+        new_p = same_cutoff.predict_proba(rows[FEATURES].astype(float))[:, 1]
     except Exception as exc:  # noqa: BLE001
         return None, None, f"стару модель не вдалося оцінити на новому фолді ({type(exc).__name__})"
-    vintages = sorted(unseen["vintage"].astype(str).str[:10].unique())
+    vintages = sorted(rows["vintage"].astype(str).str[:10].unique())
     detail = vintages[0] if len(vintages) == 1 else f"{vintages[0]}..{vintages[-1]}"
-    return (quality_by_type(rows, old_p), quality_by_type(rows, unseen["p"].to_numpy()),
-            f"{detail} (previous model fitted through {last_seen})")
+    return (quality_by_type(rows, old_p), quality_by_type(rows, new_p),
+            f"{detail} (both fitted through {last_seen})")
+
+
+def _current_split() -> tuple[str, str, str]:
+    """The OOT split the new metrics.json was measured on."""
+    split = _oot_split(ART / "metrics.json")
+    if split is None:
+        raise ValueError("metrics.json has no oot_split")
+    return split
 
 
 def _print_comparison(old: dict, new: dict) -> None:
@@ -487,8 +503,6 @@ def main() -> int:
     new_auc = _pooled_oot_auc(ART / "metrics.json")
     cs_auc = _crosssell_oot_auc(ART / "metrics.json")
 
-    # The regression gate only means something when both AUCs come from the same rows, and the
-    # previous model has to be out of sample on them.
     comparison_note = ""
     gate_new_auc = new_auc
     if old_auc is not None and not _same_evaluation_rows(backup_dir):
@@ -498,8 +512,8 @@ def main() -> int:
                                f"правило датасету), {detail}; діє лише абсолютний поріг")
             old_auc = None
         else:
-            print(f"previous model against the new one on the out-of-time rows neither was "
-                  f"fitted on, {detail}:")
+            print(f"previous model against the new recipe at the same training cutoff, on "
+                  f"out-of-time rows neither saw, {detail}:")
             _print_comparison(old_quality, new_quality_unseen)
             metrics = json.loads((ART / "metrics.json").read_text())
             metrics["previous_model_on_unseen_rows"] = {

@@ -312,10 +312,12 @@ def _fold_frame():
     return frame
 
 
-def _old_model(tmp_path, monkeypatch, *, informative: bool):
+def _old_model(tmp_path, monkeypatch, *, informative: bool,
+               fitted_through: str | None = "2026-08-01"):
     import joblib
     from sklearn.linear_model import LogisticRegression
 
+    from app.ml import train
     from app.ml.train import FEATURES
 
     art = tmp_path / "artifacts"
@@ -324,25 +326,47 @@ def _old_model(tmp_path, monkeypatch, *, informative: bool):
     backup.mkdir()
     monkeypatch.setattr(retrain, "ART", art)
     monkeypatch.setattr(retrain, "PARQUET", tmp_path / "ds.parquet")
+    monkeypatch.setattr(train, "DATA", tmp_path / "ds.parquet")
     frame = _fold_frame()
     frame.to_parquet(retrain.PARQUET, index=False)
     target = frame["label"] if informative else 1 - frame["label"]
     model = LogisticRegression(max_iter=500).fit(frame[FEATURES].astype(float), target)
     joblib.dump(model, backup / "propensity_model.joblib")
-    (backup / "model_meta.json").write_text(json.dumps({"features": FEATURES}))
+    meta = {"features": FEATURES}
+    if fitted_through is not None:
+        meta["training_vintages"] = sorted(
+            v for v in frame["vintage"].unique() if v <= fitted_through)
+    (backup / "model_meta.json").write_text(json.dumps(meta))
+    test = frame[frame["vintage"] >= "2026-08-01"].copy()
+    test["_p"] = 1.0 - test["label"] * 0.5
+    train.write_oot_predictions(test, "_p")
     return art, backup
 
 
-def test_previous_model_is_scored_on_the_current_fold_with_brier_and_calibration(tmp_path, monkeypatch):
+def test_previous_model_is_compared_only_on_vintages_it_never_saw(tmp_path, monkeypatch):
     _art, backup = _old_model(tmp_path, monkeypatch, informative=True)
-    quality, detail = retrain._old_quality_on_current_split(backup)
-    assert detail == "2026-08-01..2026-09-01"
-    assert quality["pooled"]["n"] == 80 and quality["reorder_due"]["n"] == 80
-    assert quality["pooled"]["auc"] > 0.9
-    assert 0.0 <= quality["pooled"]["brier"] < 0.25
-    assert 0.0 <= quality["pooled"]["calibration_error"] <= 1.0
-    assert quality["cross_sell"] == {"n": 0}
-    assert retrain._old_auc_on_current_split(backup)[0] == pytest.approx(quality["pooled"]["auc"])
+    old, new, detail = retrain._quality_on_unseen_rows(backup)
+    assert detail == "2026-09-01 (previous model fitted through 2026-08-01)"
+    assert old["pooled"]["n"] == 40 and new["pooled"]["n"] == 40
+    assert old["pooled"]["auc"] > 0.9
+    assert new["pooled"]["auc"] == pytest.approx(0.0)
+    assert 0.0 <= old["pooled"]["brier"] < 0.25
+    assert 0.0 <= old["pooled"]["calibration_error"] <= 1.0
+    assert old["cross_sell"] == {"n": 0}
+
+
+def test_no_comparison_when_the_previous_model_was_fitted_on_the_whole_fold(tmp_path, monkeypatch):
+    _art, backup = _old_model(tmp_path, monkeypatch, informative=True,
+                              fitted_through="2026-09-01")
+    old, new, detail = retrain._quality_on_unseen_rows(backup)
+    assert old is None and new is None
+    assert "2026-09-01" in detail
+
+
+def test_no_comparison_when_the_training_vintages_are_unknown(tmp_path, monkeypatch):
+    _art, backup = _old_model(tmp_path, monkeypatch, informative=True, fitted_through=None)
+    old, _new, detail = retrain._quality_on_unseen_rows(backup)
+    assert old is None and "вінтажах" in detail
 
 
 def test_stored_auc_is_not_trusted_when_the_dataset_rule_changed(tmp_path, monkeypatch):
@@ -362,8 +386,17 @@ def test_stored_auc_is_not_trusted_when_the_dataset_rule_changed(tmp_path, monke
 def test_unreadable_dataset_disables_the_comparison_instead_of_crashing(tmp_path, monkeypatch):
     _art, backup = _old_model(tmp_path, monkeypatch, informative=True)
     retrain.PARQUET.write_bytes(b"broken")
-    quality, detail = retrain._old_quality_on_current_split(backup)
-    assert quality is None and "не вдалося" in detail
+    old, _new, detail = retrain._quality_on_unseen_rows(backup)
+    assert old is None and "не вдалося" in detail
+
+
+def test_last_training_vintage(tmp_path):
+    meta = tmp_path / "model_meta.json"
+    meta.write_text(json.dumps({"training_vintages": ["2026-06-01", "2026-09-01", "2026-07-01"]}))
+    assert retrain._last_training_vintage(meta) == "2026-09-01"
+    meta.write_text(json.dumps({}))
+    assert retrain._last_training_vintage(meta) is None
+    assert retrain._last_training_vintage(tmp_path / "missing.json") is None
 
 
 def test_work_dir_run_never_points_at_production(tmp_path, monkeypatch):
@@ -405,3 +438,66 @@ def test_calibration_error_and_fold_quality():
     assert train.dataset_rule_of(frame) == "a"
     assert train.dataset_rule_of(pd.DataFrame({"dataset_rule": ["a", "b"]})) is None
     assert train.dataset_rule_of(pd.DataFrame({"x": [1]})) is None
+
+
+def _main_with_rescore(tmp_path, monkeypatch, *, new_scores_label: bool) -> int:
+    import sys
+
+    import joblib
+    from sklearn.linear_model import LogisticRegression
+
+    from app.ml import train
+    from app.ml.train import FEATURES
+
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    monkeypatch.setattr(retrain, "ART", art)
+    monkeypatch.setattr(retrain, "PARQUET", tmp_path / "ds.parquet")
+    monkeypatch.setattr(train, "DATA", tmp_path / "ds.parquet")
+    frame = _fold_frame()
+    seen = frame[frame["vintage"] <= "2026-08-01"]
+    joblib.dump(LogisticRegression(max_iter=500).fit(seen[FEATURES].astype(float), seen["label"]),
+                art / "propensity_model.joblib")
+    history_meta = {"source_history_start": "2025-01-01", "training_window_days": 365}
+    (art / "model_meta.json").write_text(json.dumps({
+        **history_meta, "features": FEATURES,
+        "training_vintages": ["2026-05-01", "2026-06-01", "2026-07-01", "2026-08-01"]}))
+    (art / "metrics.json").write_text(json.dumps({
+        "production_model": "hgb", "oot": {"hgb": {"auc": 0.99}},
+        "oot_split": {"train_max": "2026-06-01", "test": ["2026-07-01", "2026-08-01"]}}))
+
+    def fake_rebuild(snapshots, include_live):
+        frame.to_parquet(retrain.PARQUET, index=False)
+        return {"backfill_rows": len(frame), "live_rows": 0, "cross_sell_n": 0,
+                "cross_sell_base_rate": 0.0}
+
+    def fake_train():
+        test = frame[frame["vintage"] >= "2026-08-01"].copy()
+        test["_p"] = test["label"] * 0.5 + 0.25 if new_scores_label else 0.5
+        train.write_oot_predictions(test, "_p")
+        joblib.dump("NEW", art / "propensity_model.joblib")
+        (art / "metrics.json").write_text(json.dumps({
+            "n_rows": 200, "n_clients": 40, "base_rate": 0.4, "production_model": "hgb",
+            "cv": {"hgb": {"auc": 0.7}}, "oot": {"hgb": {"auc": 0.70}},
+            "benchmark": {"oot": {"auc_old": 0.5}},
+            "oot_split": {"train_max": "2026-07-01", "test": ["2026-08-01", "2026-09-01"]}}))
+        (art / "MODEL_CARD.md").write_text("rows 200 clients 40 base 40.0% CV 0.700 OOT 0.700 old 0.500")
+        (art / "model_meta.json").write_text(json.dumps({
+            **history_meta, "features": FEATURES,
+            "training_vintages": ["2026-05-01", "2026-06-01", "2026-07-01", "2026-08-01",
+                                  "2026-09-01"]}))
+
+    monkeypatch.setattr(retrain, "_rebuild_dataset", fake_rebuild)
+    monkeypatch.setattr(retrain, "_retrain_in_place", fake_train)
+    monkeypatch.setattr(sys, "argv", ["retrain.py", "--auc-floor", "0.62", "--min-head-rows", "1"])
+    return retrain.main()
+
+
+def test_gate_compares_on_unseen_rows_not_the_stored_auc(tmp_path, monkeypatch):
+    assert _main_with_rescore(tmp_path, monkeypatch, new_scores_label=True) == 0
+    metrics = json.loads((tmp_path / "artifacts" / "metrics.json").read_text())
+    assert metrics["previous_model_on_unseen_rows"]["rows"].startswith("2026-09-01")
+
+
+def test_gate_refuses_a_new_model_worse_on_unseen_rows(tmp_path, monkeypatch):
+    assert _main_with_rescore(tmp_path, monkeypatch, new_scores_label=False) == 1

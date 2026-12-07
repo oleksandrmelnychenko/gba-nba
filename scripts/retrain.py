@@ -11,8 +11,9 @@ Pipeline (reuses the existing build/train logic verbatim — no duplicated model
      conversions count more than the backfill proxy. TODAY there are 0 live labels, so this is a
      no-op and the set is backfill-only — but the path is wired and tested.
   4. RETRAIN the calibrated HGB/logit propensity model (app.ml.train.main) in place.
-  5. VALIDATE — the gate: pooled OOT AUC must be >= --auc-floor (default 0.62) AND
-     >= old_pooled_OOT_AUC - --auc-epsilon (default 0.01).
+  5. VALIDATE — the gate: pooled OOT AUC must be >= --auc-floor (default 0.62) AND, on the test
+     vintages the previous production model was never fitted on, the new model's pre-refit AUC
+     must be >= the previous model's AUC - --auc-epsilon (default 0.01).
        PASS -> keep the freshly trained artifacts; print summary.
        FAIL -> RESTORE the backed-up artifacts (the service never sees a regressed model).
 
@@ -158,35 +159,63 @@ def _same_evaluation_rows(backup_dir: Path) -> bool:
             and _dataset_rule(ART / "model_meta.json") == _dataset_rule(backup_dir / "model_meta.json"))
 
 
-def _old_quality_on_current_split(backup_dir: Path) -> tuple[dict | None, str]:
-    """AUC, Brier and calibration of the PREVIOUS production model on the CURRENT test fold,
-    pooled and per task type — the same rows the new model's oot_quality is reported on."""
+def _last_training_vintage(meta_path: Path) -> str | None:
+    """The newest vintage a model was fitted on; None when its metadata cannot prove it."""
+    try:
+        vintages = json.loads(meta_path.read_text()).get("training_vintages")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(vintages, list) or not vintages:
+        return None
+    return max(str(vintage)[:10] for vintage in vintages)
+
+
+def _quality_on_unseen_rows(backup_dir: Path) -> tuple[dict | None, dict | None, str]:
+    """The PREVIOUS production model and the new one on the same test rows, restricted to the
+    vintages the previous model was never fitted on.
+
+    The production model is refit on every vintage of its dataset. When the window rolls one
+    month, the new test fold still holds the previous model's newest vintage, and re-scoring the
+    previous model there is partly in-sample. Only vintages after its last training vintage
+    are a fair out-of-time comparison. The new model is read from the predictions it made on
+    the test fold before its own final refit.
+    """
     import joblib
     import pandas as pd
 
-    from app.ml.train import FEATURES, quality_by_type, resolve_oot_split
+    from app.ml.train import FEATURES, oot_predictions_path, quality_by_type
 
     old_meta_path = backup_dir / "model_meta.json"
     if old_meta_path.exists():
         old_features = json.loads(old_meta_path.read_text()).get("features")
         if old_features and list(old_features) != list(FEATURES):
-            return None, "набір ознак змінився — стару модель не можна оцінити на новому фолді"
+            return None, None, "набір ознак змінився — стару модель не можна оцінити на новому фолді"
+    last_seen = _last_training_vintage(old_meta_path)
+    if last_seen is None:
+        return None, None, "невідомо, на яких вінтажах навчена стара модель"
 
     model_path = backup_dir / "propensity_model.joblib"
-    if not model_path.exists() or not PARQUET.exists():
-        return None, "немає старої моделі або свіжого датасету"
+    predictions_path = oot_predictions_path()
+    if not model_path.exists() or not PARQUET.exists() or not predictions_path.exists():
+        return None, None, "немає старої моделі, свіжого датасету або OOT-прогнозів нової моделі"
 
     try:
         frame = pd.read_parquet(PARQUET)
-        frame["vd"] = pd.to_datetime(frame["vintage"])
-        _, test_lo, test_hi = resolve_oot_split(frame["vd"].tolist())
-        test = frame[(frame["vd"] >= test_lo) & (frame["vd"] <= test_hi)]
-        if test.empty or test["label"].nunique() < 2:
-            return None, "новий тестовий фолд порожній або без обох класів"
-        probabilities = joblib.load(model_path).predict_proba(test[FEATURES].astype(float))[:, 1]
+        predictions = pd.read_parquet(predictions_path)
+        unseen = predictions[predictions["vintage"].astype(str).str[:10] > last_seen]
+        if unseen.empty:
+            return None, None, (f"тестовий фолд не має вінтажів після {last_seen}, "
+                                "на яких стару модель не навчали")
+        rows = frame.iloc[unseen["row"].to_numpy()]
+        if rows["label"].nunique() < 2:
+            return None, None, "незнайомі старій моделі рядки не мають обох класів"
+        old_p = joblib.load(model_path).predict_proba(rows[FEATURES].astype(float))[:, 1]
     except Exception as exc:  # noqa: BLE001
-        return None, f"стару модель не вдалося оцінити на новому фолді ({type(exc).__name__})"
-    return quality_by_type(test, probabilities), f"{test_lo}..{test_hi}"
+        return None, None, f"стару модель не вдалося оцінити на новому фолді ({type(exc).__name__})"
+    vintages = sorted(unseen["vintage"].astype(str).str[:10].unique())
+    detail = vintages[0] if len(vintages) == 1 else f"{vintages[0]}..{vintages[-1]}"
+    return (quality_by_type(rows, old_p), quality_by_type(rows, unseen["p"].to_numpy()),
+            f"{detail} (previous model fitted through {last_seen})")
 
 
 def _print_comparison(old: dict, new: dict) -> None:
@@ -208,21 +237,6 @@ def _print_comparison(old: dict, new: dict) -> None:
               f"{cell(a, 'auc', 8)} {cell(b, 'auc', 8)}  {cell(a, 'brier', 9)} {cell(b, 'brier', 9)}  "
               f"{cell(a, 'calibration_error', 11)} {cell(b, 'calibration_error', 11)}  "
               f"{cell(a, 'mean_p', 10)} {cell(b, 'mean_p', 10)} {cell(b or a, 'base_rate', 9)}")
-
-
-def _old_auc_on_current_split(backup_dir: Path) -> tuple[float | None, str]:
-    """Score the PREVIOUS production model on the CURRENT test fold.
-
-    The dataset window rolls forward every run, so the AUC stored in the old metrics.json was
-    measured on an older, different test fold. Comparing it to the new number would flag a
-    regression whenever the fresh window is simply harder — and would block every retrain
-    forever. Re-scoring the old model on the new fold makes the delta gate an apples-to-apples
-    comparison again.
-    """
-    quality, detail = _old_quality_on_current_split(backup_dir)
-    if quality is None:
-        return None, detail
-    return float(quality["pooled"]["auc"]), detail
 
 
 def _crosssell_oot_auc(metrics_path: Path) -> float | None:
@@ -473,30 +487,31 @@ def main() -> int:
     new_auc = _pooled_oot_auc(ART / "metrics.json")
     cs_auc = _crosssell_oot_auc(ART / "metrics.json")
 
-    # The regression gate only means something when both AUCs come from the same test fold.
+    # The regression gate only means something when both AUCs come from the same rows, and the
+    # previous model has to be out of sample on them.
     comparison_note = ""
-    old_quality, old_quality_detail = (None, "")
-    if old_auc is not None:
-        old_quality, old_quality_detail = _old_quality_on_current_split(backup_dir)
+    gate_new_auc = new_auc
     if old_auc is not None and not _same_evaluation_rows(backup_dir):
+        old_quality, new_quality_unseen, detail = _quality_on_unseen_rows(backup_dir)
         if old_quality is None:
-            old_auc = None
             comparison_note = ("regression gate disabled: тестові рядки змінились (вікно OOT або "
-                               f"правило датасету), {old_quality_detail}")
+                               f"правило датасету), {detail}; діє лише абсолютний поріг")
+            old_auc = None
         else:
+            print(f"previous model against the new one on the out-of-time rows neither was "
+                  f"fitted on, {detail}:")
+            _print_comparison(old_quality, new_quality_unseen)
+            metrics = json.loads((ART / "metrics.json").read_text())
+            metrics["previous_model_on_unseen_rows"] = {
+                "rows": detail, "previous": old_quality, "new": new_quality_unseen,
+            }
+            (ART / "metrics.json").write_text(json.dumps(metrics, indent=2, default=float))
             rescored = float(old_quality["pooled"]["auc"])
-            comparison_note = (f"old AUC re-scored on the current fold {old_quality_detail}: "
-                               f"{old_auc:.4f} -> {rescored:.4f}")
+            gate_new_auc = float(new_quality_unseen["pooled"]["auc"])
+            comparison_note = (f"regression gate on {detail}: previous {rescored:.4f}, "
+                               f"new {gate_new_auc:.4f} (stored previous {old_auc:.4f} was "
+                               "measured on another fold)")
             old_auc = rescored
-    new_quality = json.loads((ART / "metrics.json").read_text()).get("oot_quality")
-    if old_quality is not None and new_quality:
-        print(f"previous model against the new one on the same out-of-time rows {old_quality_detail} "
-              "(the previous model was fitted on vintages that include this fold; the new one is "
-              "scored before its final refit, so the comparison leans towards the previous model):")
-        _print_comparison(old_quality, new_quality)
-        metrics = json.loads((ART / "metrics.json").read_text())
-        metrics["previous_model_on_current_fold"] = old_quality
-        (ART / "metrics.json").write_text(json.dumps(metrics, indent=2, default=float))
 
     from app.core.config import get_settings
     min_head_rows = (args.min_head_rows if args.min_head_rows is not None
@@ -504,7 +519,7 @@ def main() -> int:
     _publish_heads(ART / "metrics.json", ART / "model_meta.json", min_head_rows, args.auc_floor)
 
     floor_ok = new_auc >= args.auc_floor
-    regress_ok = old_auc is None or new_auc >= old_auc - args.auc_epsilon
+    regress_ok = old_auc is None or gate_new_auc >= old_auc - args.auc_epsilon
     passed = floor_ok and regress_ok
 
     if comparison_note:
@@ -512,8 +527,9 @@ def main() -> int:
     print(f"new pooled OOT AUC   = {new_auc:.4f}   (floor {args.auc_floor:.2f} -> "
           f"{'OK' if floor_ok else 'FAIL'})")
     if old_auc is not None:
-        print(f"old pooled OOT AUC   = {old_auc:.4f}   (delta {new_auc - old_auc:+.4f}, "
-              f"eps {args.auc_epsilon} -> {'OK' if regress_ok else 'FAIL'})")
+        print(f"old pooled OOT AUC   = {old_auc:.4f}   (new on the same rows {gate_new_auc:.4f}, "
+              f"delta {gate_new_auc - old_auc:+.4f}, eps {args.auc_epsilon} -> "
+              f"{'OK' if regress_ok else 'FAIL'})")
     if cs_auc is not None:
         print(f"cross_sell OOT AUC   = {cs_auc:.4f}   (reported, not gated)")
     print(f"dataset: backfill={ds_summary['backfill_rows']} live={ds_summary['live_rows']}  "
@@ -543,7 +559,7 @@ def main() -> int:
         if not floor_ok:
             why.append(f"{new_auc:.4f} < floor {args.auc_floor:.2f}")
         if not regress_ok:
-            why.append(f"{new_auc:.4f} < old {old_auc:.4f} - eps {args.auc_epsilon}")
+            why.append(f"{gate_new_auc:.4f} < old {old_auc:.4f} - eps {args.auc_epsilon}")
         if not card_ok:
             why.append("MODEL_CARD.md is stale or missing")
         if not history_ok:

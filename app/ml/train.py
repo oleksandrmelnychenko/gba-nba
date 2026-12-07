@@ -252,6 +252,26 @@ def honest_oot_report(test: pd.DataFrame, p_col: str) -> dict:
     return out
 
 
+def oot_predictions_path() -> Path:
+    """Where the production model's out-of-time predictions of the latest training run live."""
+    return DATA.with_name("nba_oot_predictions.parquet")
+
+
+def write_oot_predictions(test: pd.DataFrame, p_col: str) -> Path:
+    """Persist the test-fold predictions made before the final refit, keyed by dataset row.
+
+    The retrain gate compares them with the previous model on the rows that model never saw.
+    """
+    out = pd.DataFrame({
+        "row": test.index.to_numpy(dtype=np.int64),
+        "vintage": test["vintage"].astype(str).to_numpy(),
+        "p": test[p_col].to_numpy(dtype=float),
+    })
+    path = oot_predictions_path()
+    out.to_parquet(path, index=False)
+    return path
+
+
 def build_hgb() -> HistGradientBoostingClassifier:
     return HistGradientBoostingClassifier(
         learning_rate=0.06, max_iter=400, max_leaf_nodes=31,
@@ -636,6 +656,7 @@ def main() -> None:
     print(f"\n=== Production model: {prod_name} ===")
 
     report["oot_honest"] = honest_oot_report(df_te, f"_p_{prod_name}")
+    write_oot_predictions(df_te, f"_p_{prod_name}")
 
     # ----------------------------------------------------------------- final fit on ALL data
     # Refit the chosen calibrated model on the full dataset for serving.
